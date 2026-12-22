@@ -1,0 +1,27 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::508137168365:oidc-provider/token.actions.githubusercontent.com"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
+        },
+        "StringLike": {
+          "token.actions.githubusercontent.com:sub": [
+            "repo:Darshan791830/my-attendance-demo:environment:dev",
+            "repo:Darshan791830/my-attendance-demo:ref:refs/heads/main",
+            "repo:Darshan791830/fargate-sqs-poc:environment:dev",
+            "repo:Darshan791830/fargate-sqs-poc:ref:refs/heads/main",
+            "repo:Darshan791830@*/fargate-sqs-poc@*:environment:dev",
+            "repo:Darshan791830@*/fargate-sqs-poc@*:ref:refs/heads/main"
+          ]
+        }
+      }
+    }
+  ]
+}
