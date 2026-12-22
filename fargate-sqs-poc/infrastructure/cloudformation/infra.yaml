@@ -1,0 +1,219 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Fargate + SQS FIFO parallel-processing POC (standalone, separate from the attendance-portal demo)'
+
+# What this creates:
+#   - 1 SQS FIFO queue (+ 1 dead-letter queue) - the "Option B" fix being tested
+#   - 1 ECS cluster, running 2 Fargate tasks continuously (DesiredCount = 2)
+#     Each task = 2 containers: the worker (polls SQS, writes to Mongo) + a Mongo sidecar
+#   - 1 IAM task role with permission to send/receive/delete SQS messages
+#   - 1 security group (no inbound ports needed - this POC has no web UI)
+#   - 1 CloudWatch log group
+#
+# This is a SEPARATE stack from attendance-portal-dev. It shares only the
+# VPC/subnet and the AWS account. Nothing here touches the attendance-portal
+# resources or the real scheduling system.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedPattern: '^[a-z0-9-]+$'
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Existing VPC (reusing the same one as the attendance-portal demo)
+
+  PublicSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Existing PUBLIC subnet(s) for the tasks
+
+  ECRRepositoryUri:
+    Type: String
+    Description: ECR repository URI for the worker image (created by the pipeline)
+
+  ImageTag:
+    Type: String
+    Default: latest
+
+  TaskCpu:
+    Type: String
+    Default: '256'
+    AllowedValues: ['256', '512', '1024']
+
+  TaskMemory:
+    Type: String
+    Default: '512'
+    AllowedValues: ['512', '1024', '2048']
+
+  DesiredCount:
+    Type: Number
+    Default: 2
+    AllowedValues: [0, 1, 2, 3]
+    Description: Number of parallel workers. 2 is the point of this POC (proves no duplicate/missed jobs with multiple workers). 0 pauses it.
+
+Resources:
+  # ==================== SQS ====================
+
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'fargate-sqs-poc-${Environment}-dlq.fifo'
+      FifoQueue: true
+      MessageRetentionPeriod: 1209600  # 14 days, so failed jobs aren't lost before anyone looks
+
+  JobQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'fargate-sqs-poc-${Environment}-jobs.fifo'
+      FifoQueue: true
+      ContentBasedDeduplication: false   # the producer supplies its own MessageDeduplicationId (the job_id)
+      VisibilityTimeout: 60              # must be >= the worker's VisibilityTimeout setting
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: 5               # after 5 failed attempts, move to the DLQ instead of retrying forever
+
+  # ==================== NETWORKING ====================
+
+  ECSTaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Fargate SQS POC task security group (no inbound ports - worker only, no web UI)
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: Allow all outbound (SQS, ECR, CloudWatch Logs)
+      Tags:
+        - Key: Application
+          Value: fargate-sqs-poc
+
+  # ==================== IAM ====================
+
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'fargate-sqs-poc-${Environment}-execution-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        - 'arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy'
+
+  # Task role: what the WORKER CODE itself is allowed to do (separate from the execution role above)
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'fargate-sqs-poc-${Environment}-task-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: 'sts:AssumeRole'
+      Policies:
+        - PolicyName: sqs-access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:SendMessage
+                Resource:
+                  - !GetAtt JobQueue.Arn
+                  - !GetAtt DeadLetterQueue.Arn
+
+  # ==================== LOGGING ====================
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/fargate-sqs-poc/${Environment}'
+      RetentionInDays: 7
+
+  # ==================== ECS ====================
+
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub 'fargate-sqs-poc-${Environment}-cluster'
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub 'fargate-sqs-poc-${Environment}'
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      RuntimePlatform:
+        CpuArchitecture: X86_64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: mongo
+          Image: 'mongo:4.4'
+          Essential: true
+          PortMappings:
+            - ContainerPort: 27017
+              HostPort: 27017
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: mongo
+
+        - Name: worker
+          Image: !Sub '${ECRRepositoryUri}:${ImageTag}'
+          Essential: true
+          DependsOn:
+            - ContainerName: mongo
+              Condition: START
+          Environment:
+            - Name: QUEUE_URL
+              Value: !Ref JobQueue
+            - Name: MONGO_URL
+              Value: 'mongodb://localhost:27017'
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: worker
+
+  Service:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub 'fargate-sqs-poc-${Environment}-service'
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref TaskDefinition
+      DesiredCount: !Ref DesiredCount
+      LaunchType: FARGATE
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED   # needed so each task can reach SQS/ECR/CloudWatch over the internet
+          Subnets: !Ref PublicSubnetIds
+          SecurityGroups:
+            - !Ref ECSTaskSecurityGroup
+
+Outputs:
+  ClusterName:
+    Value: !Ref Cluster
+  ServiceName:
+    Value: !GetAtt Service.Name
+  QueueUrl:
+    Description: Pass this to the producer script as QUEUE_URL
+    Value: !Ref JobQueue
+  DeadLetterQueueUrl:
+    Value: !Ref DeadLetterQueue
