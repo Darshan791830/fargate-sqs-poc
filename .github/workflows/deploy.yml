@@ -1,0 +1,152 @@
+name: Deploy Fargate + SQS POC
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Choose environment to deploy'
+        required: true
+        default: 'dev'
+        type: choice
+        options:
+          - dev
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+  AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+
+jobs:
+  build-and-deploy:
+    name: Deploy to ${{ github.event.inputs.environment }}
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    environment:
+      name: ${{ github.event.inputs.environment }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Configure AWS credentials (OIDC -> deploy role)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::${{ env.AWS_ACCOUNT_ID }}:role/attendance-portal-GitHubActionsOIDCRole
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: fargate-sqs-poc-deploy
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity --query 'Account' --output text > /dev/null
+
+      - name: Set environment variables
+        id: vars
+        env:
+          ENVIRONMENT: ${{ github.event.inputs.environment }}
+        run: |
+          echo "ENVIRONMENT=$ENVIRONMENT" >> $GITHUB_OUTPUT
+          echo "IMAGE_TAG=${GITHUB_SHA::8}" >> $GITHUB_OUTPUT
+          echo "ECR_REPOSITORY=fargate-sqs-poc-$ENVIRONMENT" >> $GITHUB_OUTPUT
+          echo "STACK_NAME=fargate-sqs-poc-$ENVIRONMENT" >> $GITHUB_OUTPUT
+
+      - name: Create ECR repository if not exists
+        env:
+          ECR_REPOSITORY: ${{ steps.vars.outputs.ECR_REPOSITORY }}
+        run: |
+          aws ecr describe-repositories --repository-names $ECR_REPOSITORY > /dev/null 2>&1 || \
+          aws ecr create-repository --repository-name $ECR_REPOSITORY \
+            --image-scanning-configuration scanOnPush=true --encryption-configuration encryptionType=AES256 > /dev/null
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build Docker image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: ${{ steps.vars.outputs.ECR_REPOSITORY }}
+          IMAGE_TAG: ${{ steps.vars.outputs.IMAGE_TAG }}
+        run: |
+          docker build --platform linux/amd64 -f infrastructure/docker/Dockerfile -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG .
+          docker tag $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG $ECR_REGISTRY/$ECR_REPOSITORY:latest
+
+      - name: Push Docker image to ECR
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: ${{ steps.vars.outputs.ECR_REPOSITORY }}
+          IMAGE_TAG: ${{ steps.vars.outputs.IMAGE_TAG }}
+        run: |
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG --quiet
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest --quiet
+
+      - name: Deploy CloudFormation stack
+        env:
+          IMAGE_TAG: ${{ steps.vars.outputs.IMAGE_TAG }}
+          STACK_NAME: ${{ steps.vars.outputs.STACK_NAME }}
+        run: |
+          PARAM_FILE="infrastructure/cloudformation/parameters.json"
+          TEMPLATE_FILE="infrastructure/cloudformation/infra.yaml"
+
+          jq --arg IMAGE_TAG "$IMAGE_TAG" \
+            '(.[] | select(.ParameterKey == "ImageTag") | .ParameterValue) = $IMAGE_TAG' \
+            $PARAM_FILE > /tmp/params-updated.json
+
+          STACK_STATUS=$(aws cloudformation describe-stacks --stack-name $STACK_NAME --query 'Stacks[0].StackStatus' --output text 2>/dev/null || echo "DOES_NOT_EXIST")
+
+          if [[ "$STACK_STATUS" == "ROLLBACK_COMPLETE" ]]; then
+            aws cloudformation delete-stack --stack-name $STACK_NAME
+            aws cloudformation wait stack-delete-complete --stack-name $STACK_NAME
+            STACK_STATUS="DOES_NOT_EXIST"
+          fi
+
+          if [[ "$STACK_STATUS" == "DOES_NOT_EXIST" ]]; then
+            aws cloudformation create-stack \
+              --stack-name $STACK_NAME \
+              --template-body file://$TEMPLATE_FILE \
+              --parameters file:///tmp/params-updated.json \
+              --capabilities CAPABILITY_NAMED_IAM \
+              --region $AWS_REGION > /dev/null
+            aws cloudformation wait stack-create-complete --stack-name $STACK_NAME
+          else
+            UPDATE_OUTPUT=$(aws cloudformation update-stack \
+              --stack-name $STACK_NAME \
+              --template-body file://$TEMPLATE_FILE \
+              --parameters file:///tmp/params-updated.json \
+              --capabilities CAPABILITY_NAMED_IAM \
+              --region $AWS_REGION 2>&1) || UPDATE_EXIT_CODE=$?
+
+            if [ -z "$UPDATE_EXIT_CODE" ]; then
+              aws cloudformation wait stack-update-complete --stack-name $STACK_NAME
+            elif ! echo "$UPDATE_OUTPUT" | grep -q "No updates are to be performed"; then
+              echo "$UPDATE_OUTPUT"
+              exit 1
+            fi
+          fi
+
+      - name: Show CloudFormation failure reasons
+        if: failure()
+        env:
+          STACK_NAME: ${{ steps.vars.outputs.STACK_NAME }}
+        run: |
+          aws cloudformation describe-stack-events --stack-name $STACK_NAME \
+            --query "StackEvents[?contains(ResourceStatus, 'FAILED')].[LogicalResourceId,ResourceStatus,ResourceStatusReason]" \
+            --output table || true
+
+      - name: Print queue URL and next steps
+        env:
+          STACK_NAME: ${{ steps.vars.outputs.STACK_NAME }}
+        run: |
+          QUEUE_URL=$(aws cloudformation describe-stacks --stack-name $STACK_NAME \
+            --query "Stacks[0].Outputs[?OutputKey=='QueueUrl'].OutputValue | [0]" --output text)
+          echo "### Queue URL (use this as QUEUE_URL on your PC)" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "$QUEUE_URL" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "Queue URL: $QUEUE_URL"
+
+      - name: Deployment summary
+        env:
+          IMAGE_TAG: ${{ steps.vars.outputs.IMAGE_TAG }}
+          ENVIRONMENT: ${{ steps.vars.outputs.ENVIRONMENT }}
+        run: echo "Deployed $ENVIRONMENT:$IMAGE_TAG"
